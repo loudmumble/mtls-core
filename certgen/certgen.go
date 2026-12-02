@@ -21,6 +21,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -31,8 +32,27 @@ type CA struct {
 	CertPEM []byte
 }
 
+// IssueOptions configures leaf certificate issuance via CA.IssueWithOptions.
+type IssueOptions struct {
+	CommonName  string
+	DNSNames    []string
+	IPAddresses []net.IP
+	URIs        []*url.URL
+	Validity    time.Duration
+	// ExtKeyUsage sets the certificate's extended key usages. When empty,
+	// defaults to both ExtKeyUsageServerAuth and ExtKeyUsageClientAuth.
+	ExtKeyUsage []x509.ExtKeyUsage
+}
+
 func serialNumber() (*big.Int, error) {
-	return rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	// RFC 5280 §4.1.2.2 requires a strictly positive integer up to 20 octets.
+	// Sample uniformly from [1, 2^128 - 1].
+	max := new(big.Int).Sub(new(big.Int).Lsh(big.NewInt(1), 128), big.NewInt(1))
+	n, err := rand.Int(rand.Reader, max)
+	if err != nil {
+		return nil, err
+	}
+	return n.Add(n, big.NewInt(1)), nil
 }
 
 func pemBlock(typ string, der []byte) []byte {
@@ -41,6 +61,13 @@ func pemBlock(typ string, der []byte) []byte {
 
 // NewCA creates a new self-signed CA (ECDSA P-256) valid for `validity`.
 func NewCA(org string, validity time.Duration) (*CA, error) {
+	org = strings.TrimSpace(org)
+	if org == "" {
+		return nil, errors.New("certgen: organization name is required")
+	}
+	if validity <= 0 {
+		return nil, errors.New("certgen: CA validity must be positive")
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("ca key: %w", err)
@@ -71,45 +98,78 @@ func NewCA(org string, validity time.Duration) (*CA, error) {
 	return &CA{Cert: cert, Key: key, CertPEM: pemBlock("CERTIFICATE", der)}, nil
 }
 
-// LoadCA parses a CA from PEM certificate + key.
+// LoadCA parses and validates a CA from PEM certificate + private key.
+// It verifies that the certificate is a non-expired CA with KeyUsageCertSign
+// and that the private key matches the certificate's public key.
 func LoadCA(certPEM, keyPEM []byte) (*CA, error) {
 	cb, _ := pem.Decode(certPEM)
-	if cb == nil {
+	if cb == nil || cb.Type != "CERTIFICATE" {
 		return nil, errors.New("invalid CA certificate PEM")
 	}
 	cert, err := x509.ParseCertificate(cb.Bytes)
 	if err != nil {
 		return nil, fmt.Errorf("parse CA cert: %w", err)
 	}
+	if !cert.IsCA || cert.KeyUsage&x509.KeyUsageCertSign == 0 {
+		return nil, errors.New("certificate is not a CA with cert-signing key usage")
+	}
+	if time.Now().After(cert.NotAfter) {
+		return nil, errors.New("CA certificate is expired")
+	}
 	kb, _ := pem.Decode(keyPEM)
 	if kb == nil {
 		return nil, errors.New("invalid CA key PEM")
 	}
-	k, err := x509.ParsePKCS8PrivateKey(kb.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("parse CA key: %w", err)
+	var key *ecdsa.PrivateKey
+	switch kb.Type {
+	case "PRIVATE KEY":
+		k, err := x509.ParsePKCS8PrivateKey(kb.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse CA key: %w", err)
+		}
+		var ok bool
+		key, ok = k.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("CA key is not ECDSA")
+		}
+	case "EC PRIVATE KEY":
+		k, err := x509.ParseECPrivateKey(kb.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse CA key: %w", err)
+		}
+		key = k
+	default:
+		return nil, fmt.Errorf("unsupported CA key PEM type %q", kb.Type)
 	}
-	key, ok := k.(*ecdsa.PrivateKey)
-	if !ok {
-		return nil, errors.New("CA key is not ECDSA")
+	if !key.PublicKey.Equal(cert.PublicKey) {
+		return nil, errors.New("CA private key does not match certificate public key")
 	}
-	return &CA{Cert: cert, Key: key, CertPEM: certPEM}, nil
+	return &CA{Cert: cert, Key: key, CertPEM: pemBlock("CERTIFICATE", cert.Raw)}, nil
 }
 
 // Pool returns a cert pool containing the CA — the trust root for verifying peers.
 func (ca *CA) Pool() *x509.CertPool {
 	pool := x509.NewCertPool()
-	pool.AddCert(ca.Cert)
+	if ca != nil && ca.Cert != nil {
+		pool.AddCert(ca.Cert)
+	}
 	return pool
 }
 
 // PEM returns the CA certificate and private key as PEM bytes.
 func (ca *CA) PEM() (certPEM, keyPEM []byte, err error) {
+	if ca == nil || ca.Cert == nil || ca.Key == nil {
+		return nil, nil, errors.New("certgen: uninitialized CA")
+	}
 	keyDER, err := x509.MarshalPKCS8PrivateKey(ca.Key)
 	if err != nil {
 		return nil, nil, err
 	}
-	return ca.CertPEM, pemBlock("PRIVATE KEY", keyDER), nil
+	certOut := ca.CertPEM
+	if len(certOut) == 0 {
+		certOut = pemBlock("CERTIFICATE", ca.Cert.Raw)
+	}
+	return certOut, pemBlock("PRIVATE KEY", keyDER), nil
 }
 
 // Issue creates a leaf certificate signed by the CA, valid for BOTH server and
@@ -124,6 +184,56 @@ func (ca *CA) Issue(cn string, dnsNames []string, ips []net.IP, validity time.Du
 // URI SAN is authoritative because only the CA can sign it; consumers read it
 // back via mtls.PeerIdentity. uris may be nil (equivalent to Issue).
 func (ca *CA) IssueURI(cn string, dnsNames []string, ips []net.IP, uris []*url.URL, validity time.Duration) (certPEM, keyPEM []byte, err error) {
+	return ca.IssueWithOptions(IssueOptions{
+		CommonName:  cn,
+		DNSNames:    dnsNames,
+		IPAddresses: ips,
+		URIs:        uris,
+		Validity:    validity,
+	})
+}
+
+// IssueWithOptions creates a leaf certificate signed by the CA using opts.
+// Leaf certificates use ECDSA P-256 with KeyUsageDigitalSignature (RFC 5480)
+// and BasicConstraintsValid=true, IsCA=false.
+func (ca *CA) IssueWithOptions(opts IssueOptions) (certPEM, keyPEM []byte, err error) {
+	if ca == nil || ca.Cert == nil || ca.Key == nil {
+		return nil, nil, errors.New("certgen: uninitialized CA")
+	}
+	if opts.Validity <= 0 {
+		return nil, nil, errors.New("certgen: leaf validity must be positive")
+	}
+	now := time.Now()
+	if now.After(ca.Cert.NotAfter) {
+		return nil, nil, errors.New("certgen: CA certificate is expired")
+	}
+	notAfter := now.Add(opts.Validity)
+	if notAfter.After(ca.Cert.NotAfter) {
+		if notAfter.Sub(ca.Cert.NotAfter) > time.Second {
+			return nil, nil, errors.New("certgen: leaf validity exceeds CA expiration")
+		}
+		notAfter = ca.Cert.NotAfter
+	}
+	for _, d := range opts.DNSNames {
+		if strings.TrimSpace(d) == "" {
+			return nil, nil, errors.New("certgen: empty DNS SAN")
+		}
+	}
+	for _, ip := range opts.IPAddresses {
+		if len(ip) == 0 {
+			return nil, nil, errors.New("certgen: empty IP SAN")
+		}
+	}
+	for _, u := range opts.URIs {
+		if u == nil || u.Scheme == "" {
+			return nil, nil, errors.New("certgen: invalid URI SAN (nil or missing scheme)")
+		}
+	}
+	extKeyUsage := opts.ExtKeyUsage
+	if len(extKeyUsage) == 0 {
+		extKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
+	}
+
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, err
@@ -132,17 +242,18 @@ func (ca *CA) IssueURI(cn string, dnsNames []string, ips []net.IP, uris []*url.U
 	if err != nil {
 		return nil, nil, err
 	}
-	now := time.Now()
 	tmpl := &x509.Certificate{
-		SerialNumber: sn,
-		Subject:      pkix.Name{CommonName: cn},
-		NotBefore:    now.Add(-time.Minute),
-		NotAfter:     now.Add(validity),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
-		DNSNames:     dnsNames,
-		IPAddresses:  ips,
-		URIs:         uris,
+		SerialNumber:          sn,
+		Subject:               pkix.Name{CommonName: opts.CommonName},
+		NotBefore:             now.Add(-time.Minute),
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           extKeyUsage,
+		BasicConstraintsValid: true,
+		IsCA:                  false,
+		DNSNames:              opts.DNSNames,
+		IPAddresses:           opts.IPAddresses,
+		URIs:                  opts.URIs,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, &key.PublicKey, ca.Key)
 	if err != nil {
@@ -155,20 +266,58 @@ func (ca *CA) IssueURI(cn string, dnsNames []string, ips []net.IP, uris []*url.U
 	return pemBlock("CERTIFICATE", der), pemBlock("PRIVATE KEY", keyDER), nil
 }
 
-// Fingerprint returns the SHA-256 hex of a PEM certificate (for pinning/audit).
+// Fingerprint returns the SHA-256 hex of a PEM X.509 certificate (for pinning/audit).
 func Fingerprint(certPEM []byte) (string, error) {
 	b, _ := pem.Decode(certPEM)
-	if b == nil {
+	if b == nil || b.Type != "CERTIFICATE" {
 		return "", errors.New("invalid certificate PEM")
 	}
-	sum := sha256.Sum256(b.Bytes)
+	cert, err := x509.ParseCertificate(b.Bytes)
+	if err != nil {
+		return "", fmt.Errorf("parse certificate: %w", err)
+	}
+	sum := sha256.Sum256(cert.Raw)
 	return hex.EncodeToString(sum[:]), nil
 }
 
-// WriteFile writes data to path with 0600 perms, creating parent dirs (0700).
+// WriteFile atomically writes data to path with 0600 perms, creating parent
+// dirs (0700). Using a temp file + rename ensures 0600 permissions even when
+// replacing an existing file with looser perms, avoids following symlinks at
+// path, and prevents partial writes on failure.
 func WriteFile(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o600)
+	tmp, err := os.CreateTemp(dir, ".mtls-tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	success := false
+	defer func() {
+		if !success {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	success = true
+	return nil
 }
