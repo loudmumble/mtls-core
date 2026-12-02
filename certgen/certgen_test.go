@@ -1,15 +1,23 @@
 package certgen
 
 import (
+	"crypto/x509"
+	"encoding/pem"
 	"net"
+	"net/url"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 )
 
 func TestCAIssueAndReload(t *testing.T) {
-	ca, err := NewCA("test-fleet", time.Hour)
+	ca, err := NewCA("test-fleet", 2*time.Hour)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if ca.Cert.SerialNumber.Sign() <= 0 {
+		t.Fatalf("CA serial number must be positive, got %v", ca.Cert.SerialNumber)
 	}
 
 	certPEM, keyPEM, err := ca.Issue("svc", []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
@@ -20,21 +28,186 @@ func TestCAIssueAndReload(t *testing.T) {
 		t.Fatal("issued empty PEM")
 	}
 
-	// CA round-trips through PEM.
+	// Verify X.509 leaf profile (RFC 5480 ECDSA KeyUsage + BasicConstraints).
+	block, _ := pem.Decode(certPEM)
+	if block == nil {
+		t.Fatal("failed to decode leaf cert PEM")
+	}
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse leaf cert: %v", err)
+	}
+	if leaf.SerialNumber.Sign() <= 0 {
+		t.Fatalf("leaf serial number must be positive, got %v", leaf.SerialNumber)
+	}
+	if leaf.KeyUsage != x509.KeyUsageDigitalSignature {
+		t.Fatalf("leaf KeyUsage = %v, want KeyUsageDigitalSignature only", leaf.KeyUsage)
+	}
+	if !leaf.BasicConstraintsValid || leaf.IsCA {
+		t.Fatalf("leaf BasicConstraintsValid=%v IsCA=%v, want true/false", leaf.BasicConstraintsValid, leaf.IsCA)
+	}
+	if leaf.NotAfter.After(ca.Cert.NotAfter) {
+		t.Fatalf("leaf NotAfter (%v) exceeds CA NotAfter (%v)", leaf.NotAfter, ca.Cert.NotAfter)
+	}
+
+	// CA round-trips through PEM (PKCS#8) and SEC1 EC PRIVATE KEY.
 	cp, kp, err := ca.PEM()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadCA(cp, kp); err != nil {
-		t.Fatalf("LoadCA: %v", err)
+		t.Fatalf("LoadCA PKCS#8: %v", err)
+	}
+	ecDER, err := x509.MarshalECPrivateKey(ca.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ecPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: ecDER})
+	if _, err := LoadCA(cp, ecPEM); err != nil {
+		t.Fatalf("LoadCA SEC1 EC PRIVATE KEY: %v", err)
 	}
 
-	// Fingerprint is non-empty and stable.
+	// Fingerprint is non-empty, stable, and rejects private key PEM.
 	fp1, err := Fingerprint(certPEM)
 	if err != nil || fp1 == "" {
 		t.Fatalf("fingerprint: %q err=%v", fp1, err)
 	}
 	if fp2, _ := Fingerprint(certPEM); fp2 != fp1 {
 		t.Fatal("fingerprint not stable")
+	}
+	if _, err := Fingerprint(keyPEM); err == nil {
+		t.Fatal("Fingerprint must reject private key PEM")
+	}
+}
+
+func TestValidationAndHardening(t *testing.T) {
+	if _, err := NewCA("", time.Hour); err == nil {
+		t.Fatal("NewCA must reject empty org")
+	}
+	if _, err := NewCA("fleet", 0); err == nil {
+		t.Fatal("NewCA must reject zero validity")
+	}
+	if _, err := NewCA("fleet", -time.Minute); err == nil {
+		t.Fatal("NewCA must reject negative validity")
+	}
+
+	ca1, err := NewCA("fleet-1", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca2, err := NewCA("fleet-2", time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// LoadCA rejects mismatched cert and key.
+	cp1, _, _ := ca1.PEM()
+	_, kp2, _ := ca2.PEM()
+	if _, err := LoadCA(cp1, kp2); err == nil {
+		t.Fatal("LoadCA must reject mismatched CA cert and key")
+	}
+
+	// LoadCA rejects a leaf cert + key (non-CA).
+	leafCert, leafKey, err := ca1.Issue("leaf", nil, nil, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadCA(leafCert, leafKey); err == nil {
+		t.Fatal("LoadCA must reject a non-CA leaf certificate")
+	}
+
+	// Issue rejects invalid validity, validity > CA expiration, nil URI, empty DNS/IP.
+	if _, _, err := ca1.Issue("bad", nil, nil, 0); err == nil {
+		t.Fatal("Issue must reject non-positive validity")
+	}
+	if _, _, err := ca1.Issue("too-long", nil, nil, 2*time.Hour); err == nil {
+		t.Fatal("Issue must reject leaf validity exceeding CA expiration")
+	}
+	if _, _, err := ca1.IssueURI("nil-uri", nil, nil, []*url.URL{nil}, time.Minute); err == nil {
+		t.Fatal("IssueURI must reject nil *url.URL")
+	}
+	noScheme, _ := url.Parse("fleet/agent/x")
+	if _, _, err := ca1.IssueURI("no-scheme", nil, nil, []*url.URL{noScheme}, time.Minute); err == nil {
+		t.Fatal("IssueURI must reject URI without scheme")
+	}
+	if _, _, err := ca1.Issue("empty-dns", []string{""}, nil, time.Minute); err == nil {
+		t.Fatal("Issue must reject empty DNS SAN")
+	}
+	if _, _, err := ca1.Issue("nil-ip", nil, []net.IP{nil}, time.Minute); err == nil {
+		t.Fatal("Issue must reject nil IP SAN")
+	}
+
+	// IssueWithOptions supports client-only ExtKeyUsage scoping.
+	cliCertPEM, _, err := ca1.IssueWithOptions(IssueOptions{
+		CommonName:  "client-only",
+		Validity:    time.Minute,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := pem.Decode(cliCertPEM)
+	cliCert, err := x509.ParseCertificate(b.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cliCert.ExtKeyUsage) != 1 || cliCert.ExtKeyUsage[0] != x509.ExtKeyUsageClientAuth {
+		t.Fatalf("ExtKeyUsage = %v, want [ExtKeyUsageClientAuth]", cliCert.ExtKeyUsage)
+	}
+
+	// Nil/uninitialized CA fails safely without panicking.
+	var nilCA *CA
+	if _, _, err := nilCA.PEM(); err == nil {
+		t.Fatal("nil CA PEM must error")
+	}
+	if _, _, err := nilCA.Issue("x", nil, nil, time.Minute); err == nil {
+		t.Fatal("nil CA Issue must error")
+	}
+	if nilCA.Pool() == nil {
+		t.Fatal("nil CA Pool must return non-nil empty pool")
+	}
+}
+
+func TestWriteFilePermissionsAndSymlinkSafety(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "secret.key")
+
+	// Pre-create with overly permissive 0644 mode; WriteFile must tighten to 0600.
+	if err := os.WriteFile(target, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFile(target, []byte("new-secret")); err != nil {
+		t.Fatal(err)
+	}
+	st, err := os.Stat(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := st.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("WriteFile perm = %o, want 0600", perm)
+	}
+
+	// WriteFile must not follow a symlink at path (replaces symlink atomically).
+	outside := filepath.Join(dir, "outside.txt")
+	if err := os.WriteFile(outside, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link.key")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteFile(link, []byte("replaced")); err != nil {
+		t.Fatal(err)
+	}
+	gotOutside, _ := os.ReadFile(outside)
+	if string(gotOutside) != "untouched" {
+		t.Fatalf("WriteFile followed symlink and modified target: %q", string(gotOutside))
+	}
+	lst, err := os.Lstat(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lst.Mode()&os.ModeSymlink != 0 {
+		t.Fatal("expected symlink to be replaced with regular file")
 	}
 }
