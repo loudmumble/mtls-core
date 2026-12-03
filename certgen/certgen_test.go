@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -136,6 +137,9 @@ func TestValidationAndHardening(t *testing.T) {
 	if _, _, err := ca1.Issue("nil-ip", nil, []net.IP{nil}, time.Minute); err == nil {
 		t.Fatal("Issue must reject nil IP SAN")
 	}
+	if _, _, err := ca1.Issue("bad-ip-len", nil, []net.IP{{1, 2, 3}}, time.Minute); err == nil {
+		t.Fatal("Issue must reject invalid-length IP SAN")
+	}
 
 	// IssueWithOptions supports client-only ExtKeyUsage scoping.
 	cliCertPEM, _, err := ca1.IssueWithOptions(IssueOptions{
@@ -179,12 +183,21 @@ func TestWriteFilePermissionsAndSymlinkSafety(t *testing.T) {
 	if err := WriteFile(target, []byte("new-secret")); err != nil {
 		t.Fatal(err)
 	}
-	st, err := os.Stat(target)
+	got, err := os.ReadFile(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if perm := st.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("WriteFile perm = %o, want 0600", perm)
+	if string(got) != "new-secret" {
+		t.Fatalf("WriteFile content = %q, want %q", string(got), "new-secret")
+	}
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := st.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("WriteFile perm = %o, want 0600", perm)
+		}
 	}
 
 	// WriteFile must not follow a symlink at path (replaces symlink atomically).
@@ -194,10 +207,20 @@ func TestWriteFilePermissionsAndSymlinkSafety(t *testing.T) {
 	}
 	link := filepath.Join(dir, "link.key")
 	if err := os.Symlink(outside, link); err != nil {
+		if runtime.GOOS == "windows" {
+			t.Skipf("skipping symlink check on windows: %v", err)
+		}
 		t.Fatal(err)
 	}
 	if err := WriteFile(link, []byte("replaced")); err != nil {
 		t.Fatal(err)
+	}
+	gotLink, err := os.ReadFile(link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotLink) != "replaced" {
+		t.Fatalf("WriteFile link content = %q, want %q", string(gotLink), "replaced")
 	}
 	gotOutside, _ := os.ReadFile(outside)
 	if string(gotOutside) != "untouched" {
