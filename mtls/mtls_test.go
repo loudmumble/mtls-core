@@ -1,12 +1,21 @@
 package mtls
 
 import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -321,5 +330,238 @@ func TestLoadCertPool(t *testing.T) {
 	}
 	if _, err := LoadCertPool(nil); err == nil {
 		t.Fatal("LoadCertPool must error on empty PEM")
+	}
+}
+
+// TestEndToEndLifecycle proves all features work together simultaneously:
+// TLS 1.3 + X25519MLKEM768, DynamicServerConfig/DynamicClientConfig with
+// CertReloader, chained WithRevocation + WithPeerAuthorizer, key-preserving
+// RenewWithKey (identical SPKIFingerprint), CRL revocation, CSR signing, and
+// SPKI-pin revocation.
+func TestEndToEndLifecycle(t *testing.T) {
+	dir := t.TempDir()
+	ca, err := certgen.NewCA("lifecycle", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM, _, err := ca.PEM()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := LoadCertPool(caPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Write server and initial client certs to disk.
+	srvCert, srvKey, err := ca.Issue("server", []string{"localhost"}, []net.IP{net.IPv4(127, 0, 0, 1)}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srvCertPath := filepath.Join(dir, "srv.crt")
+	srvKeyPath := filepath.Join(dir, "srv.key")
+	if err := certgen.WriteFile(srvCertPath, srvCert); err != nil {
+		t.Fatal(err)
+	}
+	if err := certgen.WriteFile(srvKeyPath, srvKey); err != nil {
+		t.Fatal(err)
+	}
+
+	athenaURI, _ := url.Parse("spiffe://lifecycle/agent/athena")
+	cliCert1, cliKey1, err := ca.IssueURI("athena", nil, nil, []*url.URL{athenaURI}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliCertPath := filepath.Join(dir, "cli.crt")
+	cliKeyPath := filepath.Join(dir, "cli.key")
+	if err := certgen.WriteFile(cliCertPath, cliCert1); err != nil {
+		t.Fatal(err)
+	}
+	if err := certgen.WriteFile(cliKeyPath, cliKey1); err != nil {
+		t.Fatal(err)
+	}
+
+	srvReloader, err := NewCertReloader(srvCertPath, srvKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cliReloader, err := NewCertReloader(cliCertPath, cliKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rl := NewRevocationList()
+	srvCfg, err := DynamicServerConfig(
+		srvReloader, pool,
+		WithRevocation(rl),
+		WithPeerAuthorizer(func(id Identity) error {
+			if id.URI != athenaURI.String() {
+				return errors.New("unauthorized URI")
+			}
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Require PQ hybrid key exchange simultaneously with all other features.
+	srvCfg.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+
+	ts := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id, err := PeerIdentity(r.TLS)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusUnauthorized)
+			return
+		}
+		serial := r.TLS.VerifiedChains[0][0].SerialNumber.Text(16)
+		io.WriteString(w, id.URI+"|"+id.SPKIFingerprint+"|"+serial)
+	}))
+	ts.TLS = srvCfg
+	ts.StartTLS()
+	defer ts.Close()
+
+	cliCfg, err := DynamicClientConfig(cliReloader, pool, "localhost", WithRevocation(rl))
+	if err != nil {
+		t.Fatal(err)
+	}
+	doCall := func(cfg *tls.Config) ([]string, error) {
+		client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg, DisableKeepAlives: true}}
+		resp, err := client.Get(ts.URL)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return strings.SplitN(string(b), "|", 3), nil
+	}
+
+	// 1) Initial authorized handshake succeeds.
+	got1, err := doCall(cliCfg)
+	if err != nil {
+		t.Fatalf("initial handshake failed: %v", err)
+	}
+	if got1[0] != athenaURI.String() {
+		t.Fatalf("URI = %q, want %q", got1[0], athenaURI.String())
+	}
+	initialSPKI, initialSerial := got1[1], got1[2]
+
+	// 2) Valid CA-signed client with unauthorized URI is rejected at handshake.
+	lokiURI, _ := url.Parse("spiffe://lifecycle/agent/loki")
+	lokiCert, lokiKey, err := ca.IssueURI("loki", nil, nil, []*url.URL{lokiURI}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lokiCfg, err := ClientConfig(lokiCert, lokiKey, pool, "localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := doCall(lokiCfg); err == nil {
+		t.Fatal("WithPeerAuthorizer must reject unauthorized URI at handshake")
+	}
+
+	// 3) Key-preserving renewal + hot-reload: same SPKIFingerprint, new serial.
+	renewedPEM, err := ca.RenewWithKey(cliKey1, certgen.IssueOptions{
+		CommonName: "athena",
+		URIs:       []*url.URL{athenaURI},
+		Validity:   time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("RenewWithKey: %v", err)
+	}
+	if err := certgen.WriteFile(cliCertPath, renewedPEM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliReloader.Reload(); err != nil {
+		t.Fatalf("cliReloader.Reload: %v", err)
+	}
+	got2, err := doCall(cliCfg)
+	if err != nil {
+		t.Fatalf("post-renewal handshake failed: %v", err)
+	}
+	if got2[1] != initialSPKI {
+		t.Fatalf("SPKIFingerprint changed across RenewWithKey: got %q want %q", got2[1], initialSPKI)
+	}
+	if got2[2] == initialSerial {
+		t.Fatal("serial number did not change after hot-reload")
+	}
+
+	// 4) Failed Reload leaves active certificate intact.
+	badCertPath := filepath.Join(dir, "bad.crt")
+	badKeyPath := filepath.Join(dir, "bad.key")
+	_ = certgen.WriteFile(badCertPath, srvCert)
+	_ = certgen.WriteFile(badKeyPath, srvKey)
+	resilient, err := NewCertReloader(badCertPath, badKeyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(badCertPath, []byte("corrupt"), 0o600)
+	if err := resilient.Reload(); err == nil {
+		t.Fatal("Reload on corrupt cert must error")
+	}
+	if cert, err := resilient.GetCertificate(nil); err != nil || cert == nil {
+		t.Fatalf("active cert lost after failed Reload: cert=%v err=%v", cert, err)
+	}
+
+	// 5) CRL revocation blocks the renewed cert immediately.
+	rb, _ := pem.Decode(renewedPEM)
+	renewedCert, _ := x509.ParseCertificate(rb.Bytes)
+	crlPEM, err := ca.IssueCRL([]certgen.RevokedCert{{SerialNumber: renewedCert.SerialNumber}}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crl, err := certgen.ParseCRL(crlPEM, ca.Cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rl.AddCRL(crl); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := doCall(cliCfg); err == nil {
+		t.Fatal("revoked certificate was accepted after CRL update")
+	}
+
+	// 6) Replacement via SignCSR + hot-reload restores access with a new SPKI.
+	newKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "athena"},
+	}, newKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+	csrCertPEM, err := ca.SignCSR(csrPEM, certgen.IssueOptions{
+		CommonName: "athena",
+		URIs:       []*url.URL{athenaURI},
+		Validity:   time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("SignCSR: %v", err)
+	}
+	newKeyDER, _ := x509.MarshalPKCS8PrivateKey(newKey)
+	newKeyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: newKeyDER})
+	if err := certgen.WriteFile(cliCertPath, csrCertPEM); err != nil {
+		t.Fatal(err)
+	}
+	if err := certgen.WriteFile(cliKeyPath, newKeyPEM); err != nil {
+		t.Fatal(err)
+	}
+	if err := cliReloader.Reload(); err != nil {
+		t.Fatalf("Reload after SignCSR: %v", err)
+	}
+	got3, err := doCall(cliCfg)
+	if err != nil {
+		t.Fatalf("handshake after SignCSR replacement failed: %v", err)
+	}
+	if got3[1] == initialSPKI {
+		t.Fatal("expected new SPKIFingerprint after key rotation via SignCSR")
+	}
+
+	// 7) SPKI-pin revocation immediately blocks the replacement cert.
+	rl.RevokeSPKI(got3[1])
+	if _, err := doCall(cliCfg); err == nil {
+		t.Fatal("certificate was accepted after SPKI revocation")
 	}
 }

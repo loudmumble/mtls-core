@@ -6,6 +6,7 @@
 package certgen
 
 import (
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -116,35 +117,41 @@ func LoadCA(certPEM, keyPEM []byte) (*CA, error) {
 	if time.Now().After(cert.NotAfter) {
 		return nil, errors.New("CA certificate is expired")
 	}
-	kb, _ := pem.Decode(keyPEM)
-	if kb == nil {
-		return nil, errors.New("invalid CA key PEM")
-	}
-	var key *ecdsa.PrivateKey
-	switch kb.Type {
-	case "PRIVATE KEY":
-		k, err := x509.ParsePKCS8PrivateKey(kb.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("parse CA key: %w", err)
-		}
-		var ok bool
-		key, ok = k.(*ecdsa.PrivateKey)
-		if !ok {
-			return nil, errors.New("CA key is not ECDSA")
-		}
-	case "EC PRIVATE KEY":
-		k, err := x509.ParseECPrivateKey(kb.Bytes)
-		if err != nil {
-			return nil, fmt.Errorf("parse CA key: %w", err)
-		}
-		key = k
-	default:
-		return nil, fmt.Errorf("unsupported CA key PEM type %q", kb.Type)
+	key, err := parseECDSAPrivateKeyPEM(keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("CA key: %w", err)
 	}
 	if !key.PublicKey.Equal(cert.PublicKey) {
 		return nil, errors.New("CA private key does not match certificate public key")
 	}
 	return &CA{Cert: cert, Key: key, CertPEM: pemBlock("CERTIFICATE", cert.Raw)}, nil
+}
+
+func parseECDSAPrivateKeyPEM(keyPEM []byte) (*ecdsa.PrivateKey, error) {
+	kb, _ := pem.Decode(keyPEM)
+	if kb == nil {
+		return nil, errors.New("invalid private key PEM")
+	}
+	switch kb.Type {
+	case "PRIVATE KEY":
+		k, err := x509.ParsePKCS8PrivateKey(kb.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse key: %w", err)
+		}
+		key, ok := k.(*ecdsa.PrivateKey)
+		if !ok {
+			return nil, errors.New("private key is not ECDSA")
+		}
+		return key, nil
+	case "EC PRIVATE KEY":
+		k, err := x509.ParseECPrivateKey(kb.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse key: %w", err)
+		}
+		return k, nil
+	default:
+		return nil, fmt.Errorf("unsupported private key PEM type %q", kb.Type)
+	}
 }
 
 // Pool returns a cert pool containing the CA — the trust root for verifying peers.
@@ -200,50 +207,99 @@ func (ca *CA) IssueWithOptions(opts IssueOptions) (certPEM, keyPEM []byte, err e
 	if ca == nil || ca.Cert == nil || ca.Key == nil {
 		return nil, nil, errors.New("certgen: uninitialized CA")
 	}
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, nil, err
+	}
+	certPEM, err = ca.signLeaf(&key.PublicKey, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, nil, err
+	}
+	return certPEM, pemBlock("PRIVATE KEY", keyDER), nil
+}
+
+// RenewWithKey issues a new leaf certificate for an existing ECDSA private key
+// PEM (PKCS#8 or SEC1), preserving the SubjectPublicKeyInfo (and therefore
+// mtls.Identity.SPKIFingerprint) across renewals.
+func (ca *CA) RenewWithKey(keyPEM []byte, opts IssueOptions) (certPEM []byte, err error) {
+	key, err := parseECDSAPrivateKeyPEM(keyPEM)
+	if err != nil {
+		return nil, fmt.Errorf("certgen: renew key: %w", err)
+	}
+	return ca.signLeaf(&key.PublicKey, opts)
+}
+
+// SignCSR validates a PEM-encoded PKCS#10 certificate signing request (verifying
+// its proof-of-possession signature and ECDSA public key) and signs a leaf
+// certificate using CA-authoritative opts (Subject, SANs, Validity, ExtKeyUsage).
+func (ca *CA) SignCSR(csrPEM []byte, opts IssueOptions) (certPEM []byte, err error) {
+	b, _ := pem.Decode(csrPEM)
+	if b == nil || (b.Type != "CERTIFICATE REQUEST" && b.Type != "NEW CERTIFICATE REQUEST") {
+		return nil, errors.New("certgen: invalid CSR PEM")
+	}
+	csr, err := x509.ParseCertificateRequest(b.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("certgen: parse CSR: %w", err)
+	}
+	if err := csr.CheckSignature(); err != nil {
+		return nil, fmt.Errorf("certgen: invalid CSR signature: %w", err)
+	}
+	if _, ok := csr.PublicKey.(*ecdsa.PublicKey); !ok {
+		return nil, errors.New("certgen: CSR public key is not ECDSA")
+	}
+	return ca.signLeaf(csr.PublicKey, opts)
+}
+
+func (ca *CA) signLeaf(pub crypto.PublicKey, opts IssueOptions) ([]byte, error) {
+	if ca == nil || ca.Cert == nil || ca.Key == nil {
+		return nil, errors.New("certgen: uninitialized CA")
+	}
+	if pub == nil {
+		return nil, errors.New("certgen: nil public key")
+	}
 	if opts.Validity <= 0 {
-		return nil, nil, errors.New("certgen: leaf validity must be positive")
+		return nil, errors.New("certgen: leaf validity must be positive")
 	}
 	now := time.Now()
 	if now.After(ca.Cert.NotAfter) {
-		return nil, nil, errors.New("certgen: CA certificate is expired")
+		return nil, errors.New("certgen: CA certificate is expired")
 	}
 	notAfter := now.Add(opts.Validity)
 	if notAfter.After(ca.Cert.NotAfter) {
 		if notAfter.Sub(ca.Cert.NotAfter) > time.Second {
-			return nil, nil, errors.New("certgen: leaf validity exceeds CA expiration")
+			return nil, errors.New("certgen: leaf validity exceeds CA expiration")
 		}
 		notAfter = ca.Cert.NotAfter
 	}
 	for _, d := range opts.DNSNames {
 		if strings.TrimSpace(d) == "" {
-			return nil, nil, errors.New("certgen: empty DNS SAN")
+			return nil, errors.New("certgen: empty DNS SAN")
 		}
 	}
 	for _, ip := range opts.IPAddresses {
 		if len(ip) == 0 {
-			return nil, nil, errors.New("certgen: empty IP SAN")
+			return nil, errors.New("certgen: empty IP SAN")
 		}
 		if ip.To16() == nil {
-			return nil, nil, errors.New("certgen: invalid IP SAN")
+			return nil, errors.New("certgen: invalid IP SAN")
 		}
 	}
 	for _, u := range opts.URIs {
 		if u == nil || u.Scheme == "" {
-			return nil, nil, errors.New("certgen: invalid URI SAN (nil or missing scheme)")
+			return nil, errors.New("certgen: invalid URI SAN (nil or missing scheme)")
 		}
 	}
 	extKeyUsage := opts.ExtKeyUsage
 	if len(extKeyUsage) == 0 {
 		extKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth}
 	}
-
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		return nil, nil, err
-	}
 	sn, err := serialNumber()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	tmpl := &x509.Certificate{
 		SerialNumber:          sn,
@@ -258,15 +314,83 @@ func (ca *CA) IssueWithOptions(opts IssueOptions) (certPEM, keyPEM []byte, err e
 		IPAddresses:           opts.IPAddresses,
 		URIs:                  opts.URIs,
 	}
-	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, &key.PublicKey, ca.Key)
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.Cert, pub, ca.Key)
 	if err != nil {
-		return nil, nil, fmt.Errorf("sign leaf cert: %w", err)
+		return nil, fmt.Errorf("sign leaf cert: %w", err)
 	}
-	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	return pemBlock("CERTIFICATE", der), nil
+}
+
+// RevokedCert describes a revoked certificate entry for CA.IssueCRL.
+type RevokedCert struct {
+	SerialNumber   *big.Int
+	RevocationTime time.Time
+}
+
+// IssueCRL creates and signs a PEM-encoded X.509 v2 Certificate Revocation List
+// valid for `validity`.
+func (ca *CA) IssueCRL(revoked []RevokedCert, validity time.Duration) (crlPEM []byte, err error) {
+	if ca == nil || ca.Cert == nil || ca.Key == nil {
+		return nil, errors.New("certgen: uninitialized CA")
+	}
+	if ca.Cert.KeyUsage&x509.KeyUsageCRLSign == 0 {
+		return nil, errors.New("certgen: CA certificate lacks CRLSign key usage")
+	}
+	if validity <= 0 {
+		return nil, errors.New("certgen: CRL validity must be positive")
+	}
+	now := time.Now()
+	if now.After(ca.Cert.NotAfter) {
+		return nil, errors.New("certgen: CA certificate is expired")
+	}
+	entries := make([]x509.RevocationListEntry, len(revoked))
+	for i, r := range revoked {
+		if r.SerialNumber == nil || r.SerialNumber.Sign() <= 0 {
+			return nil, errors.New("certgen: revoked certificate serial number must be positive")
+		}
+		revTime := r.RevocationTime
+		if revTime.IsZero() {
+			revTime = now
+		}
+		entries[i] = x509.RevocationListEntry{
+			SerialNumber:   new(big.Int).Set(r.SerialNumber),
+			RevocationTime: revTime,
+		}
+	}
+	num, err := serialNumber()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	return pemBlock("CERTIFICATE", der), pemBlock("PRIVATE KEY", keyDER), nil
+	tmpl := &x509.RevocationList{
+		Number:                    num,
+		ThisUpdate:                now.Add(-time.Minute),
+		NextUpdate:                now.Add(validity),
+		RevokedCertificateEntries: entries,
+	}
+	der, err := x509.CreateRevocationList(rand.Reader, tmpl, ca.Cert, ca.Key)
+	if err != nil {
+		return nil, fmt.Errorf("create CRL: %w", err)
+	}
+	return pemBlock("X509 CRL", der), nil
+}
+
+// ParseCRL parses a PEM-encoded X.509 CRL and verifies its signature against caCert.
+func ParseCRL(crlPEM []byte, caCert *x509.Certificate) (*x509.RevocationList, error) {
+	if caCert == nil {
+		return nil, errors.New("certgen: nil CA certificate")
+	}
+	b, _ := pem.Decode(crlPEM)
+	if b == nil || b.Type != "X509 CRL" {
+		return nil, errors.New("certgen: invalid CRL PEM")
+	}
+	crl, err := x509.ParseRevocationList(b.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("certgen: parse CRL: %w", err)
+	}
+	if err := crl.CheckSignatureFrom(caCert); err != nil {
+		return nil, fmt.Errorf("certgen: verify CRL signature: %w", err)
+	}
+	return crl, nil
 }
 
 // Fingerprint returns the SHA-256 hex of a PEM X.509 certificate (for pinning/audit).

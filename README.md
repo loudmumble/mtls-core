@@ -20,9 +20,9 @@ post-quantum confidentiality (defeats harvest-now-decrypt-later) for free.
 > app-layer defense-in-depth *inside* the mTLS tunnel.
 
 ## Layout
-- `certgen/` — `CA` (create/load with key-pair & CA validation), `Issue` / `IssueURI` / `IssueWithOptions`, atomic 0600 PEM I/O, fingerprints.
-- `mtls/` — `LoadCertPool`, `ServerConfig` (`RequireAndVerifyClientCert`), `ClientConfig`, and `PeerIdentity` (verified channel-binding).
-- `cmd/mtls/` — CLI to bootstrap the CA and issue certs (PEM for any language).
+- `certgen/` — `CA` (`NewCA`, `LoadCA`), `Issue` / `IssueURI` / `IssueWithOptions`, key-preserving `RenewWithKey` / `SignCSR`, `IssueCRL` / `ParseCRL`, atomic `0600` PEM I/O, fingerprints.
+- `mtls/` — `LoadCertPool`, `ServerConfig` / `ClientConfig`, hot-reloadable `CertReloader` + `DynamicServerConfig` / `DynamicClientConfig`, `RevocationList` + `WithRevocation`, handshake-time `WithPeerAuthorizer`, and verified `PeerIdentity`.
+- `cmd/mtls/` — CLI to bootstrap the CA, issue/renew certs, and publish signed CRLs (all output written atomically with `0600` permissions).
 
 ## Quick start (CLI)
 ```bash
@@ -39,6 +39,15 @@ go build -o build/mtls ./cmd/mtls
 # 3. Issue a client-only workload cert (no DNS/IP SANs, ClientAuth EKU only):
 ./build/mtls issue --dir ./secrets --name agent-1 \
     --uri spiffe://my-fleet/agent/agent-1 --usage client --out ./secrets/agent-1
+
+# 4. Renew a leaf cert using its existing key (preserves SPKIFingerprint):
+./build/mtls renew --dir ./secrets --name agent-1 \
+    --key ./secrets/agent-1/agent-1.key \
+    --uri spiffe://my-fleet/agent/agent-1 --usage client \
+    --out ./secrets/agent-1 --force
+
+# 5. Revoke a compromised certificate (updates DIR/ca.crl):
+./build/mtls revoke --dir ./secrets --cert ./secrets/agent-1/agent-1.crt
 ```
 Pass `--force` when intentionally rotating/overwriting an existing CA or certificate.
 
@@ -49,31 +58,43 @@ if err != nil { log.Fatal(err) }
 pool, err := mtls.LoadCertPool(caPEM)
 if err != nil { log.Fatal(err) }
 
-crt, err := os.ReadFile("svc.crt")
-if err != nil { log.Fatal(err) }
-key, err := os.ReadFile("svc.key")
+// Hot-reloadable cert + optional revocation list + handshake-time authorizer:
+reloader, err := mtls.NewCertReloader("svc.crt", "svc.key")
 if err != nil { log.Fatal(err) }
 
-// inbound server with channel-bound peer identity:
-sc, err := mtls.ServerConfig(crt, key, pool)
+rl := mtls.NewRevocationList() // populate with rl.AddCRL(...) / rl.RevokeSPKI(...)
+
+sc, err := mtls.DynamicServerConfig(
+    reloader, pool,
+    mtls.WithRevocation(rl),
+    mtls.WithPeerAuthorizer(func(id mtls.Identity) error {
+        // Authorize on id.URI (or id.SPKIFingerprint) rather than id.Name alone.
+        if !strings.HasPrefix(id.URI, "spiffe://my-fleet/") {
+            return errors.New("unauthorized peer")
+        }
+        return nil
+    }),
+)
 if err != nil { log.Fatal(err) }
+
 h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
     id, err := mtls.PeerIdentity(r.TLS)
     if err != nil {
         http.Error(w, "unauthorized", http.StatusUnauthorized)
         return
     }
-    // Authorize on id.URI (or id.SPKIFingerprint) rather than id.Name alone.
     _ = id
 })
 srv := &http.Server{Addr: ":8443", TLSConfig: sc, Handler: h}
 log.Fatal(srv.ListenAndServeTLS("", ""))
 
-// outbound client (serverName must match a SAN on the peer's cert):
-cc, err := mtls.ClientConfig(crt, key, pool, "peer-host")
+// Outbound client (serverName must match a SAN on the peer's cert;
+// pass "" when sharing an http.Client across multiple peer hosts):
+cc, err := mtls.DynamicClientConfig(reloader, pool, "peer-host", mtls.WithRevocation(rl))
 if err != nil { log.Fatal(err) }
 client := &http.Client{Transport: &http.Transport{TLSClientConfig: cc}}
 ```
+For static (non-reloading) setups, `mtls.ServerConfig` and `mtls.ClientConfig` remain available and can also be composed via `mtls.ApplyOptions`.
 
 ## Integrate — other languages (same CA / PEMs)
 The CA and certs are plain PEM, so non-Go services use their stdlib TLS:
@@ -83,18 +104,27 @@ The CA and certs are plain PEM, so non-Go services use their stdlib TLS:
 - **Node:** `https.createServer({cert, key, ca, requestCert:true,
   rejectUnauthorized:true})`; outbound `new https.Agent({cert, key, ca})`.
 
+> Note: `X25519MLKEM768` hybrid post-quantum key exchange is guaranteed between
+> Go ≥1.24 peers; non-Go peers negotiate it when their underlying TLS stack
+> (e.g. OpenSSL ≥3.5) supports and enables `X25519MLKEM768`, otherwise falling
+> back to classical TLS 1.3 `X25519`.
+
 ## Verify
 `go build ./... && go vet ./... && go test -race ./...` — proves real mutual
 TLS 1.3 handshakes (including `X25519MLKEM768` hybrid PQ key exchange),
-verified channel-binding via `PeerIdentity`, X.509 profile & CA validation, and
-CLI safety checks.
+verified channel-binding via `PeerIdentity`, key-preserving renewals & CSR
+signing, X.509 CRL / SPKI revocation, zero-downtime `CertReloader`, and CLI
+safety checks.
 
 ## Security notes
 - `ca.key` is the root of trust — store it locked (0600), ideally offline; it is
   gitignored here and must never be committed.
+- All generated files (`.crt`, `.key`, `.crl`) are written atomically with
+  `0600` permissions.
 - Authorize peers using `Identity.URI` (or `Identity.SPKIFingerprint`), not
   `Identity.Name` alone, whenever multiple trust domains or URI path prefixes
   share a CA.
-- Rotate leaf certs on a schedule (`--days`, `--force`); re-issue and restart the service.
+- Rotate leaf certs on a schedule (`mtls renew --force` to preserve SPKI pins,
+  or `mtls issue --force` to rotate keys) and trigger `CertReloader.Reload()`.
 - Use `--usage client` for client-only workloads so they cannot serve TLS.
 - mTLS authenticates; still bind services only to the interfaces they need.
