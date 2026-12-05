@@ -1,13 +1,17 @@
-// Command mtls bootstraps a fleet CA and issues per-service certificates for
-// mTLS-core. The output is plain PEM, usable from any language (Go imports the
-// packages directly; Python/Node load the .crt/.key files).
+// Command mtls bootstraps a fleet CA, issues and renews per-service
+// certificates, and manages X.509 CRLs for mTLS-core. All output is plain PEM
+// written atomically with 0600 permissions, usable from any language (Go
+// imports the packages directly; Python/Node load the .crt/.key files).
 //
 //	mtls init-ca --org NAME --dir DIR [--days 3650] [--force]
 //	mtls issue   --dir DIR --name NAME [--dns a,b] [--ip <ip-list>] [--uri spiffe://fleet/agent/NAME] [--usage both|server|client] [--out DIR] [--days 825] [--force]
+//	mtls renew   --dir DIR --name NAME --key KEY_PATH [--dns a,b] [--ip <ip-list>] [--uri spiffe://fleet/agent/NAME] [--usage both|server|client] [--out DIR] [--days 825] [--force]
+//	mtls revoke  --dir DIR --cert CERT_PATH [--crl OUT_PATH] [--days 7]
 package main
 
 import (
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -40,6 +44,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return initCA(args[1:], stdout, stderr)
 	case "issue":
 		return issue(args[1:], stdout, stderr)
+	case "renew":
+		return renew(args[1:], stdout, stderr)
+	case "revoke":
+		return revoke(args[1:], stdout, stderr)
 	default:
 		usage(stderr)
 		return 2
@@ -53,7 +61,13 @@ func usage(w io.Writer) {
         Create a fleet CA (ca.crt, ca.key) in DIR.
 
   mtls issue --dir DIR --name NAME [--dns a,b] [--ip <ip-list>] [--uri spiffe://fleet/agent/NAME] [--usage both|server|client] [--out DIR] [--days 825] [--force]
-        Issue NAME.crt / NAME.key signed by the CA in DIR.`)
+        Issue NAME.crt / NAME.key signed by the CA in DIR.
+
+  mtls renew --dir DIR --name NAME --key KEY_PATH [--dns a,b] [--ip <ip-list>] [--uri spiffe://fleet/agent/NAME] [--usage both|server|client] [--out DIR] [--days 825] [--force]
+        Renew NAME.crt using an existing private key (preserves SPKI fingerprint).
+
+  mtls revoke --dir DIR --cert CERT_PATH [--crl OUT_PATH] [--days 7]
+        Revoke CERT_PATH and write an updated signed CRL (default: DIR/ca.crl).`)
 }
 
 func initCA(args []string, stdout, stderr io.Writer) int {
@@ -124,42 +138,13 @@ func issue(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "issue: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
 		return 2
 	}
-	if err := validateName(*name); err != nil {
-		fmt.Fprintln(stderr, "issue:", err)
-		return 2
-	}
-	validity, err := validateDays(*days)
-	if err != nil {
-		fmt.Fprintln(stderr, "issue:", err)
-		return 2
-	}
-	extKeyUsage, err := parseUsage(*usageFlag)
+	opts, err := buildIssueOptions(*name, *dns, *ips, *uris, *usageFlag, *days)
 	if err != nil {
 		fmt.Fprintln(stderr, "issue:", err)
 		return 2
 	}
 	if *out == "" {
 		*out = *dir
-	}
-
-	var ipList []net.IP
-	for _, s := range splitCSV(*ips) {
-		ip := net.ParseIP(s)
-		if ip == nil {
-			fmt.Fprintf(stderr, "issue: invalid IP SAN %q\n", s)
-			return 2
-		}
-		ipList = append(ipList, ip)
-	}
-
-	var uriList []*url.URL
-	for _, s := range splitCSV(*uris) {
-		u, perr := url.Parse(s)
-		if perr != nil || u.Scheme == "" {
-			fmt.Fprintf(stderr, "issue: invalid URI SAN %q\n", s)
-			return 2
-		}
-		uriList = append(uriList, u)
 	}
 
 	crtPath := filepath.Join(*out, *name+".crt")
@@ -169,30 +154,13 @@ func issue(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	caCert, err := os.ReadFile(filepath.Join(*dir, "ca.crt"))
-	if err != nil {
-		fmt.Fprintln(stderr, "error:", err)
-		return 1
-	}
-	caKey, err := os.ReadFile(filepath.Join(*dir, "ca.key"))
-	if err != nil {
-		fmt.Fprintln(stderr, "error:", err)
-		return 1
-	}
-	ca, err := certgen.LoadCA(caCert, caKey)
+	ca, err := loadCAFromDir(*dir)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
 
-	certPEM, keyPEM, err := ca.IssueWithOptions(certgen.IssueOptions{
-		CommonName:  *name,
-		DNSNames:    splitCSV(*dns),
-		IPAddresses: ipList,
-		URIs:        uriList,
-		Validity:    validity,
-		ExtKeyUsage: extKeyUsage,
-	})
+	certPEM, keyPEM, err := ca.IssueWithOptions(opts)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
@@ -207,6 +175,215 @@ func issue(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintf(stdout, "issued: %s, %s\n", crtPath, keyPath)
 	return 0
+}
+
+func renew(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("renew", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", ".", "directory holding ca.crt/ca.key")
+	name := fs.String("name", "", "service name (CommonName + output filename)")
+	keyPath := fs.String("key", "", "path to existing private key PEM")
+	dns := fs.String("dns", "", "comma-separated DNS SANs")
+	ips := fs.String("ip", "", "comma-separated IP SANs")
+	uris := fs.String("uri", "", "comma-separated URI SANs")
+	usageFlag := fs.String("usage", "both", "certificate usage: both, server, or client")
+	out := fs.String("out", "", "output directory (default: --dir)")
+	days := fs.Int("days", 825, "validity in days")
+	force := fs.Bool("force", false, "overwrite existing NAME.crt")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "renew: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	if strings.TrimSpace(*keyPath) == "" {
+		fmt.Fprintln(stderr, "renew: --key is required")
+		return 2
+	}
+	opts, err := buildIssueOptions(*name, *dns, *ips, *uris, *usageFlag, *days)
+	if err != nil {
+		fmt.Fprintln(stderr, "renew:", err)
+		return 2
+	}
+	if *out == "" {
+		*out = *dir
+	}
+
+	crtPath := filepath.Join(*out, *name+".crt")
+	if err := checkOverwrite(*force, crtPath); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+
+	ca, err := loadCAFromDir(*dir)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	keyPEM, err := os.ReadFile(*keyPath)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	certPEM, err := ca.RenewWithKey(keyPEM, opts)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	if err := certgen.WriteFile(crtPath, certPEM); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "renewed: %s\n", crtPath)
+	return 0
+}
+
+func revoke(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("revoke", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	dir := fs.String("dir", ".", "directory holding ca.crt/ca.key")
+	certPath := fs.String("cert", "", "path to certificate PEM to revoke")
+	crlPath := fs.String("crl", "", "output CRL path (default: DIR/ca.crl)")
+	days := fs.Int("days", 7, "CRL validity in days")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "revoke: unexpected arguments: %s\n", strings.Join(fs.Args(), " "))
+		return 2
+	}
+	if strings.TrimSpace(*certPath) == "" {
+		fmt.Fprintln(stderr, "revoke: --cert is required")
+		return 2
+	}
+	validity, err := validateDays(*days)
+	if err != nil {
+		fmt.Fprintln(stderr, "revoke:", err)
+		return 2
+	}
+	if *crlPath == "" {
+		*crlPath = filepath.Join(*dir, "ca.crl")
+	}
+
+	ca, err := loadCAFromDir(*dir)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	certPEM, err := os.ReadFile(*certPath)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	block, _ := pem.Decode(certPEM)
+	if block == nil || block.Type != "CERTIFICATE" {
+		fmt.Fprintln(stderr, "error: invalid certificate PEM")
+		return 1
+	}
+	target, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	if err := target.CheckSignatureFrom(ca.Cert); err != nil {
+		fmt.Fprintf(stderr, "error: certificate was not issued by this CA: %v\n", err)
+		return 1
+	}
+
+	var entries []certgen.RevokedCert
+	seen := make(map[string]struct{})
+	if existingPEM, err := os.ReadFile(*crlPath); err == nil {
+		existingCRL, perr := certgen.ParseCRL(existingPEM, ca.Cert)
+		if perr != nil {
+			fmt.Fprintf(stderr, "error: existing CRL %s is invalid: %v\n", *crlPath, perr)
+			return 1
+		}
+		for _, e := range existingCRL.RevokedCertificateEntries {
+			if e.SerialNumber == nil || e.SerialNumber.Sign() <= 0 {
+				continue
+			}
+			k := e.SerialNumber.Text(16)
+			if _, ok := seen[k]; !ok {
+				seen[k] = struct{}{}
+				entries = append(entries, certgen.RevokedCert{
+					SerialNumber:   e.SerialNumber,
+					RevocationTime: e.RevocationTime,
+				})
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+
+	if _, ok := seen[target.SerialNumber.Text(16)]; !ok {
+		entries = append(entries, certgen.RevokedCert{
+			SerialNumber:   target.SerialNumber,
+			RevocationTime: time.Now(),
+		})
+	}
+	crlPEM, err := ca.IssueCRL(entries, validity)
+	if err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	if err := certgen.WriteFile(*crlPath, crlPEM); err != nil {
+		fmt.Fprintln(stderr, "error:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "revoked: %s (serial %s) -> %s\n", *certPath, target.SerialNumber.Text(16), *crlPath)
+	return 0
+}
+
+func loadCAFromDir(dir string) (*certgen.CA, error) {
+	caCert, err := os.ReadFile(filepath.Join(dir, "ca.crt"))
+	if err != nil {
+		return nil, err
+	}
+	caKey, err := os.ReadFile(filepath.Join(dir, "ca.key"))
+	if err != nil {
+		return nil, err
+	}
+	return certgen.LoadCA(caCert, caKey)
+}
+
+func buildIssueOptions(name, dns, ips, uris, usageFlag string, days int) (certgen.IssueOptions, error) {
+	if err := validateName(name); err != nil {
+		return certgen.IssueOptions{}, err
+	}
+	validity, err := validateDays(days)
+	if err != nil {
+		return certgen.IssueOptions{}, err
+	}
+	extKeyUsage, err := parseUsage(usageFlag)
+	if err != nil {
+		return certgen.IssueOptions{}, err
+	}
+	var ipList []net.IP
+	for _, s := range splitCSV(ips) {
+		ip := net.ParseIP(s)
+		if ip == nil {
+			return certgen.IssueOptions{}, fmt.Errorf("invalid IP SAN %q", s)
+		}
+		ipList = append(ipList, ip)
+	}
+	var uriList []*url.URL
+	for _, s := range splitCSV(uris) {
+		u, perr := url.Parse(s)
+		if perr != nil || u.Scheme == "" {
+			return certgen.IssueOptions{}, fmt.Errorf("invalid URI SAN %q", s)
+		}
+		uriList = append(uriList, u)
+	}
+	return certgen.IssueOptions{
+		CommonName:  name,
+		DNSNames:    splitCSV(dns),
+		IPAddresses: ipList,
+		URIs:        uriList,
+		Validity:    validity,
+		ExtKeyUsage: extKeyUsage,
+	}, nil
 }
 
 func validateName(name string) error {

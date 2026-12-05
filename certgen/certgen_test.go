@@ -1,8 +1,15 @@
 package certgen
 
 import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -232,5 +239,140 @@ func TestWriteFilePermissionsAndSymlinkSafety(t *testing.T) {
 	}
 	if lst.Mode()&os.ModeSymlink != 0 {
 		t.Fatal("expected symlink to be replaced with regular file")
+	}
+}
+
+func TestRenewWithKeyAndSignCSR(t *testing.T) {
+	ca, err := NewCA("renew-fleet", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, _ := url.Parse("spiffe://renew-fleet/agent/athena")
+	cert1PEM, keyPEM, err := ca.IssueURI("athena", nil, nil, []*url.URL{u}, 30*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := pem.Decode(cert1PEM)
+	c1, err := x509.ParseCertificate(b1.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// RenewWithKey preserves SPKI while assigning a fresh serial number.
+	cert2PEM, err := ca.RenewWithKey(keyPEM, IssueOptions{
+		CommonName: "athena",
+		URIs:       []*url.URL{u},
+		Validity:   time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("RenewWithKey: %v", err)
+	}
+	b2, _ := pem.Decode(cert2PEM)
+	c2, err := x509.ParseCertificate(b2.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c1.SerialNumber.Cmp(c2.SerialNumber) == 0 {
+		t.Fatal("renewed cert must have a new serial number")
+	}
+	if !bytes.Equal(c1.RawSubjectPublicKeyInfo, c2.RawSubjectPublicKeyInfo) {
+		t.Fatal("RenewWithKey must preserve SubjectPublicKeyInfo")
+	}
+	if err := c2.CheckSignatureFrom(ca.Cert); err != nil {
+		t.Fatalf("renewed cert signature check failed: %v", err)
+	}
+
+	// SignCSR accepts a valid ECDSA CSR and enforces CA-authoritative opts.
+	csrKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject:  pkix.Name{CommonName: "untrusted-self-claim"},
+		DNSNames: []string{"evil.example"},
+	}, csrKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	csrPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER})
+	signedPEM, err := ca.SignCSR(csrPEM, IssueOptions{
+		CommonName:  "athena-csr",
+		URIs:        []*url.URL{u},
+		Validity:    time.Hour,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	})
+	if err != nil {
+		t.Fatalf("SignCSR: %v", err)
+	}
+	bs, _ := pem.Decode(signedPEM)
+	cs, err := x509.ParseCertificate(bs.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cs.Subject.CommonName != "athena-csr" || len(cs.DNSNames) != 0 {
+		t.Fatalf("SignCSR must enforce CA opts, got CN=%q DNS=%v", cs.Subject.CommonName, cs.DNSNames)
+	}
+	if !csrKey.PublicKey.Equal(cs.PublicKey) {
+		t.Fatal("signed CSR cert public key does not match CSR key")
+	}
+
+	// SignCSR rejects non-ECDSA (RSA) CSR and invalid PEM.
+	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaCSRDER, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{
+		Subject: pkix.Name{CommonName: "rsa-client"},
+	}, rsaKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsaCSRPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: rsaCSRDER})
+	if _, err := ca.SignCSR(rsaCSRPEM, IssueOptions{CommonName: "x", Validity: time.Hour}); err == nil {
+		t.Fatal("SignCSR must reject non-ECDSA CSR")
+	}
+	if _, err := ca.SignCSR(cert1PEM, IssueOptions{CommonName: "x", Validity: time.Hour}); err == nil {
+		t.Fatal("SignCSR must reject non-CSR PEM")
+	}
+}
+
+func TestCRLIssueAndParse(t *testing.T) {
+	ca, err := NewCA("crl-fleet", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherCA, err := NewCA("other-fleet", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, _, err := ca.Issue("revoked-svc", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := pem.Decode(certPEM)
+	c, _ := x509.ParseCertificate(b.Bytes)
+
+	crlPEM, err := ca.IssueCRL([]RevokedCert{{SerialNumber: c.SerialNumber}}, time.Hour)
+	if err != nil {
+		t.Fatalf("IssueCRL: %v", err)
+	}
+	crl, err := ParseCRL(crlPEM, ca.Cert)
+	if err != nil {
+		t.Fatalf("ParseCRL: %v", err)
+	}
+	if len(crl.RevokedCertificateEntries) != 1 || crl.RevokedCertificateEntries[0].SerialNumber.Cmp(c.SerialNumber) != 0 {
+		t.Fatalf("unexpected CRL entries: %+v", crl.RevokedCertificateEntries)
+	}
+
+	// ParseCRL must reject CRL signed by a different CA.
+	if _, err := ParseCRL(crlPEM, otherCA.Cert); err == nil {
+		t.Fatal("ParseCRL must reject CRL signed by untrusted CA")
+	}
+	// IssueCRL must reject non-positive validity or non-positive serials.
+	if _, err := ca.IssueCRL(nil, 0); err == nil {
+		t.Fatal("IssueCRL must reject non-positive validity")
+	}
+	if _, err := ca.IssueCRL([]RevokedCert{{SerialNumber: big.NewInt(0)}}, time.Hour); err == nil {
+		t.Fatal("IssueCRL must reject zero serial number")
 	}
 }

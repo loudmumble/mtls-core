@@ -9,9 +9,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/loudmumble/mtls-core/certgen"
 	"github.com/loudmumble/mtls-core/mtls"
 )
 
@@ -163,6 +165,11 @@ func TestCLIValidationFailures(t *testing.T) {
 		{"issue invalid usage", []string{"issue", "--dir", dir, "--name", "s3", "--usage", "admin"}},
 		{"issue trailing args", []string{"issue", "--dir", dir, "--name", "s4", "--dns", "a.com", "b.com"}},
 		{"issue days exceeds CA", []string{"issue", "--dir", dir, "--name", "s5", "--days", "5000"}},
+		{"renew missing key", []string{"renew", "--dir", dir, "--name", "s6"}},
+		{"renew trailing args", []string{"renew", "--dir", dir, "--name", "s6", "--key", "k.key", "extra"}},
+		{"revoke missing cert", []string{"revoke", "--dir", dir}},
+		{"revoke zero days", []string{"revoke", "--dir", dir, "--cert", "c.crt", "--days", "0"}},
+		{"revoke trailing args", []string{"revoke", "--dir", dir, "--cert", "c.crt", "extra"}},
 	}
 
 	for _, tc := range cases {
@@ -172,5 +179,100 @@ func TestCLIValidationFailures(t *testing.T) {
 				t.Fatalf("expected non-zero exit code for %v, got 0", tc.args)
 			}
 		})
+	}
+}
+
+func TestCLIRenewAndRevoke(t *testing.T) {
+	dir := t.TempDir()
+	if code, _, errOut := execCLI("init-ca", "--org", "fleet", "--dir", dir); code != 0 {
+		t.Fatalf("init-ca failed: %s", errOut)
+	}
+	svcDir := filepath.Join(dir, "agent")
+	if code, _, errOut := execCLI("issue",
+		"--dir", dir, "--name", "agent-1",
+		"--uri", "spiffe://fleet/agent/agent-1",
+		"--usage", "client", "--out", svcDir,
+	); code != 0 {
+		t.Fatalf("issue failed: %s", errOut)
+	}
+
+	certPath := filepath.Join(svcDir, "agent-1.crt")
+	keyPath := filepath.Join(svcDir, "agent-1.key")
+	origPEM, _ := os.ReadFile(certPath)
+	ob, _ := pem.Decode(origPEM)
+	origCert, _ := x509.ParseCertificate(ob.Bytes)
+
+	// Renew without --force refuses to overwrite existing cert.
+	if code, _, errOut := execCLI("renew",
+		"--dir", dir, "--name", "agent-1", "--key", keyPath,
+		"--uri", "spiffe://fleet/agent/agent-1", "--usage", "client", "--out", svcDir,
+	); code == 0 || !strings.Contains(errOut, "--force") {
+		t.Fatalf("expected overwrite refusal on renew, got code=%d err=%q", code, errOut)
+	}
+
+	// Renew with --force preserves SPKI and rotates serial number.
+	if code, _, errOut := execCLI("renew",
+		"--dir", dir, "--name", "agent-1", "--key", keyPath,
+		"--uri", "spiffe://fleet/agent/agent-1", "--usage", "client", "--out", svcDir, "--force",
+	); code != 0 {
+		t.Fatalf("renew --force failed: %s", errOut)
+	}
+	newPEM, _ := os.ReadFile(certPath)
+	nb, _ := pem.Decode(newPEM)
+	newCert, _ := x509.ParseCertificate(nb.Bytes)
+	if !bytes.Equal(origCert.RawSubjectPublicKeyInfo, newCert.RawSubjectPublicKeyInfo) {
+		t.Fatal("CLI renew did not preserve SPKI")
+	}
+	if origCert.SerialNumber.Cmp(newCert.SerialNumber) == 0 {
+		t.Fatal("CLI renew did not assign a new serial number")
+	}
+
+	// Revoke the renewed cert and verify CRL parses cleanly and marks cert revoked.
+	if code, _, errOut := execCLI("revoke", "--dir", dir, "--cert", certPath); code != 0 {
+		t.Fatalf("revoke failed: %s", errOut)
+	}
+	crlPath := filepath.Join(dir, "ca.crl")
+	crlPEM, err := os.ReadFile(crlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caPEM, _ := os.ReadFile(filepath.Join(dir, "ca.crt"))
+	cab, _ := pem.Decode(caPEM)
+	caCert, _ := x509.ParseCertificate(cab.Bytes)
+	crl, err := certgen.ParseCRL(crlPEM, caCert)
+	if err != nil {
+		t.Fatalf("ParseCRL on CLI output: %v", err)
+	}
+	rl := mtls.NewRevocationList()
+	if err := rl.AddCRL(crl); err != nil {
+		t.Fatal(err)
+	}
+	if !rl.IsRevoked(newCert) {
+		t.Fatal("revoked cert not marked revoked in RevocationList")
+	}
+
+	// Verify all generated files (.crt, .key, .crl) are 0600 on POSIX platforms.
+	if runtime.GOOS != "windows" {
+		for _, p := range []string{filepath.Join(dir, "ca.crt"), filepath.Join(dir, "ca.key"), certPath, keyPath, crlPath} {
+			st, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if perm := st.Mode().Perm(); perm != 0o600 {
+				t.Fatalf("%s perm = %o, want 0600", p, perm)
+			}
+		}
+	}
+
+	// Revoking a cert from a different CA must fail.
+	otherDir := t.TempDir()
+	if code, _, errOut := execCLI("init-ca", "--org", "other", "--dir", otherDir); code != 0 {
+		t.Fatalf("other init-ca failed: %s", errOut)
+	}
+	if code, _, errOut := execCLI("issue", "--dir", otherDir, "--name", "other-svc"); code != 0 {
+		t.Fatalf("other issue failed: %s", errOut)
+	}
+	if code, _, _ := execCLI("revoke", "--dir", dir, "--cert", filepath.Join(otherDir, "other-svc.crt")); code == 0 {
+		t.Fatal("revoke must reject certificate issued by a different CA")
 	}
 }
