@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -327,14 +328,40 @@ type RevokedCert struct {
 	RevocationTime time.Time
 }
 
+var lastCRLNum atomic.Int64
+
+func nextCRLNumber() *big.Int {
+	for {
+		prev := lastCRLNum.Load()
+		next := time.Now().UnixNano()
+		if next <= prev {
+			next = prev + 1
+		}
+		if lastCRLNum.CompareAndSwap(prev, next) {
+			return big.NewInt(next)
+		}
+	}
+}
+
 // IssueCRL creates and signs a PEM-encoded X.509 v2 Certificate Revocation List
-// valid for `validity`.
+// valid for `validity` with a monotonically increasing CRL number. Callers
+// maintaining a durable CRL sequence (such as `mtls revoke`) should prefer
+// IssueCRLWithNumber.
 func (ca *CA) IssueCRL(revoked []RevokedCert, validity time.Duration) (crlPEM []byte, err error) {
+	return ca.IssueCRLWithNumber(revoked, nextCRLNumber(), validity)
+}
+
+// IssueCRLWithNumber creates and signs a PEM-encoded X.509 v2 Certificate
+// Revocation List using the caller-supplied strictly positive CRL number.
+func (ca *CA) IssueCRLWithNumber(revoked []RevokedCert, number *big.Int, validity time.Duration) (crlPEM []byte, err error) {
 	if ca == nil || ca.Cert == nil || ca.Key == nil {
 		return nil, errors.New("certgen: uninitialized CA")
 	}
 	if ca.Cert.KeyUsage&x509.KeyUsageCRLSign == 0 {
 		return nil, errors.New("certgen: CA certificate lacks CRLSign key usage")
+	}
+	if number == nil || number.Sign() <= 0 {
+		return nil, errors.New("certgen: CRL number must be positive")
 	}
 	if validity <= 0 {
 		return nil, errors.New("certgen: CRL validity must be positive")
@@ -357,12 +384,8 @@ func (ca *CA) IssueCRL(revoked []RevokedCert, validity time.Duration) (crlPEM []
 			RevocationTime: revTime,
 		}
 	}
-	num, err := serialNumber()
-	if err != nil {
-		return nil, err
-	}
 	tmpl := &x509.RevocationList{
-		Number:                    num,
+		Number:                    new(big.Int).Set(number),
 		ThisUpdate:                now.Add(-time.Minute),
 		NextUpdate:                now.Add(validity),
 		RevokedCertificateEntries: entries,
