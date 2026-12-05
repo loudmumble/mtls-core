@@ -223,6 +223,9 @@ func (ca *CA) IssueWithOptions(opts IssueOptions) (certPEM, keyPEM []byte, err e
 		if len(ip) == 0 {
 			return nil, nil, errors.New("certgen: empty IP SAN")
 		}
+		if ip.To16() == nil {
+			return nil, nil, errors.New("certgen: invalid IP SAN")
+		}
 	}
 	for _, u := range opts.URIs {
 		if u == nil || u.Scheme == "" {

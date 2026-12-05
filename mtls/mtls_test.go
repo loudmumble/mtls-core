@@ -63,7 +63,7 @@ func TestMutualTLS(t *testing.T) {
 	}
 
 	// 3) Client cert from a DIFFERENT (untrusted) CA → rejected.
-	evil, err := certgen.NewCA("evil", time.Hour)
+	evil, err := certgen.NewCA("evil", 2*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestPeerIdentity(t *testing.T) {
 	}
 
 	// 5) Fail closed — unverified PeerCertificates (e.g. RequireAnyClientCert).
-	evilCA, err := certgen.NewCA("evil", time.Hour)
+	evilCA, err := certgen.NewCA("evil", 2*time.Hour)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -64,8 +64,8 @@ func PeerIdentity(cs *tls.ConnectionState) (Identity, error) {
 			id.Name = seg
 		}
 	}
-	if id.Name == "" {
-		id.Name = strings.TrimSpace(leaf.Subject.CommonName)
+	if id.Name == "" && strings.TrimSpace(leaf.Subject.CommonName) != "" {
+		id.Name = leaf.Subject.CommonName
 	}
 	if id.URI == "" && id.Name == "" {
 		return Identity{}, errors.New("mtls: verified peer certificate has no URI SAN or CommonName")
