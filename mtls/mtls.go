@@ -135,10 +135,12 @@ func WithRevocation(rl *RevocationList) ConfigOption {
 			chain := cs.VerifiedChains[0]
 			leaf := chain[0]
 			issuerRaw := leaf.RawIssuer
+			issuerKeyID := leaf.AuthorityKeyId
 			if len(chain) > 1 {
 				issuerRaw = chain[1].RawSubject
+				issuerKeyID = chain[1].SubjectKeyId
 			}
-			if rl.isRevokedWithIssuer(leaf, issuerRaw) {
+			if rl.isRevokedWithIssuer(leaf, issuerRaw, issuerKeyID) {
 				return errors.New("mtls: peer certificate is revoked")
 			}
 			return nil

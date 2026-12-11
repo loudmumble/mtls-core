@@ -33,10 +33,14 @@ func NewRevocationList() *RevocationList {
 	}
 }
 
+func issuerBucketKey(rawIssuer, keyID []byte) string {
+	return hex.EncodeToString(rawIssuer) + ":" + hex.EncodeToString(keyID)
+}
+
 // AddCRL merges all revoked serial numbers from a parsed, verified CRL into rl,
-// scoped to the CRL's issuer (crl.RawIssuer). It rejects expired CRLs and CRLs
-// whose CRL number is not strictly greater than a previously loaded CRL from
-// the same issuer.
+// scoped to both the CRL's issuer subject (crl.RawIssuer) and issuing key
+// (crl.AuthorityKeyId). It rejects expired CRLs and CRLs whose CRL number is
+// not strictly greater than a previously loaded CRL from the same issuer key.
 func (rl *RevocationList) AddCRL(crl *x509.RevocationList) error {
 	if rl == nil {
 		return errors.New("mtls: nil revocation list")
@@ -50,7 +54,7 @@ func (rl *RevocationList) AddCRL(crl *x509.RevocationList) error {
 	if !crl.NextUpdate.IsZero() && time.Now().After(crl.NextUpdate) {
 		return errors.New("mtls: CRL is expired")
 	}
-	issuerKey := string(crl.RawIssuer)
+	issuerKey := issuerBucketKey(crl.RawIssuer, crl.AuthorityKeyId)
 
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -113,17 +117,17 @@ func (rl *RevocationList) RevokeSPKI(fingerprint string) {
 	rl.spkis[fp] = struct{}{}
 }
 
-// IsRevoked reports whether leaf is revoked by issuer-scoped CRL entry,
+// IsRevoked reports whether leaf is revoked by issuer-and-key-scoped CRL entry,
 // cross-issuer serial number, or SPKI fingerprint. A nil certificate fails
 // closed (returns true).
 func (rl *RevocationList) IsRevoked(leaf *x509.Certificate) bool {
 	if leaf == nil {
 		return true
 	}
-	return rl.isRevokedWithIssuer(leaf, leaf.RawIssuer)
+	return rl.isRevokedWithIssuer(leaf, leaf.RawIssuer, leaf.AuthorityKeyId)
 }
 
-func (rl *RevocationList) isRevokedWithIssuer(leaf *x509.Certificate, issuerRaw []byte) bool {
+func (rl *RevocationList) isRevokedWithIssuer(leaf *x509.Certificate, issuerRaw, issuerKeyID []byte) bool {
 	if leaf == nil {
 		return true
 	}
@@ -133,6 +137,9 @@ func (rl *RevocationList) isRevokedWithIssuer(leaf *x509.Certificate, issuerRaw 
 	if len(issuerRaw) == 0 {
 		issuerRaw = leaf.RawIssuer
 	}
+	if len(issuerKeyID) == 0 {
+		issuerKeyID = leaf.AuthorityKeyId
+	}
 	rl.mu.RLock()
 	defer rl.mu.RUnlock()
 	if leaf.SerialNumber != nil {
@@ -140,7 +147,7 @@ func (rl *RevocationList) isRevokedWithIssuer(leaf *x509.Certificate, issuerRaw 
 		if _, ok := rl.serials[serialHex]; ok {
 			return true
 		}
-		if bucket := rl.issuerSerials[string(issuerRaw)]; bucket != nil {
+		if bucket := rl.issuerSerials[issuerBucketKey(issuerRaw, issuerKeyID)]; bucket != nil {
 			if _, ok := bucket[serialHex]; ok {
 				return true
 			}

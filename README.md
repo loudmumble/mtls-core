@@ -75,6 +75,8 @@ if crlPEM, err := os.ReadFile("ca.crl"); err == nil {
     crl, err := certgen.ParseCRL(crlPEM, caCert)
     if err != nil { log.Fatal(err) }
     if err := rl.AddCRL(crl); err != nil { log.Fatal(err) }
+} else if !errors.Is(err, os.ErrNotExist) {
+    log.Fatal(err)
 }
 
 sc, err := mtls.DynamicServerConfig(

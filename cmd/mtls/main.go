@@ -355,29 +355,6 @@ func revoke(args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// acquireFileLock creates an exclusive lockfile at lockPath (retrying briefly
-// if contended) to serialize cross-process CRL updates across platforms.
-func acquireFileLock(lockPath string) (func(), error) {
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o700); err != nil {
-		return nil, err
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			_ = f.Close()
-			return func() { _ = os.Remove(lockPath) }, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, err
-		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("timed out waiting for lock %s", lockPath)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
 func loadCAFromDir(dir string) (*certgen.CA, error) {
 	caCert, err := os.ReadFile(filepath.Join(dir, "ca.crt"))
 	if err != nil {

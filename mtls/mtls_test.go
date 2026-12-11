@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -627,6 +628,48 @@ func TestRevocationIssuerScopeAndStaleCRL(t *testing.T) {
 	// Re-importing the same or older CRL number from ca1 must be rejected as stale.
 	if err := rl.AddCRL(crl1); err == nil {
 		t.Fatal("AddCRL must reject stale/duplicate CRL number from same issuer")
+	}
+
+	// Distinct CA keys with the exact same subject name must keep separate
+	// CRL buckets and number watermarks (e.g. during name-preserving CA rotation).
+	rotA, err := certgen.NewCA("shared-name", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotB, err := certgen.NewCA("shared-name", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotLeafBPEM, _, err := rotB.Issue("leaf-b", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbB, _ := pem.Decode(rotLeafBPEM)
+	rotLeafB, _ := x509.ParseCertificate(rbB.Bytes)
+	crlAPEM, err := rotA.IssueCRLWithNumber([]certgen.RevokedCert{{SerialNumber: rotLeafB.SerialNumber}}, big.NewInt(5), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlA, err := certgen.ParseCRL(crlAPEM, rotA.Cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlBPEM, err := rotB.IssueCRLWithNumber(nil, big.NewInt(1), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlB, err := certgen.ParseCRL(crlBPEM, rotB.Cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rl.AddCRL(crlA); err != nil {
+		t.Fatalf("AddCRL(rotA #5): %v", err)
+	}
+	if err := rl.AddCRL(crlB); err != nil {
+		t.Fatalf("AddCRL(rotB #1) must not be rejected by rotA's watermark: %v", err)
+	}
+	if rl.IsRevoked(rotLeafB) {
+		t.Fatal("CRL from rotA must not revoke leaf issued by rotB with same subject name")
 	}
 
 	// GetClientCertificate returns empty cert when CRI doesn't accept active cert.
