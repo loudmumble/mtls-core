@@ -364,6 +364,22 @@ func TestCRLIssueAndParse(t *testing.T) {
 		t.Fatalf("unexpected CRL entries: %+v", crl.RevokedCertificateEntries)
 	}
 
+	// Consecutive IssueCRL calls must produce strictly increasing CRL numbers.
+	crl2PEM, err := ca.IssueCRL([]RevokedCert{{SerialNumber: c.SerialNumber}}, time.Hour)
+	if err != nil {
+		t.Fatalf("second IssueCRL: %v", err)
+	}
+	crl2, err := ParseCRL(crl2PEM, ca.Cert)
+	if err != nil {
+		t.Fatalf("second ParseCRL: %v", err)
+	}
+	if crl2.Number.Cmp(crl.Number) <= 0 {
+		t.Fatalf("CRL number did not increase monotonically: %v <= %v", crl2.Number, crl.Number)
+	}
+	if _, err := ca.IssueCRLWithNumber(nil, big.NewInt(0), time.Hour); err == nil {
+		t.Fatal("IssueCRLWithNumber must reject non-positive CRL number")
+	}
+
 	// ParseCRL must reject CRL signed by a different CA.
 	if _, err := ParseCRL(crlPEM, otherCA.Cert); err == nil {
 		t.Fatal("ParseCRL must reject CRL signed by untrusted CA")

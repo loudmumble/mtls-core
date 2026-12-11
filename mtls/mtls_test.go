@@ -1,6 +1,7 @@
 package mtls
 
 import (
+	"bytes"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -10,6 +11,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -485,21 +487,36 @@ func TestEndToEndLifecycle(t *testing.T) {
 		t.Fatal("serial number did not change after hot-reload")
 	}
 
-	// 4) Failed Reload leaves active certificate intact.
+	// 4) Failed Reload leaves the exact previous active certificate intact.
 	badCertPath := filepath.Join(dir, "bad.crt")
 	badKeyPath := filepath.Join(dir, "bad.key")
-	_ = certgen.WriteFile(badCertPath, srvCert)
-	_ = certgen.WriteFile(badKeyPath, srvKey)
+	if err := certgen.WriteFile(badCertPath, srvCert); err != nil {
+		t.Fatal(err)
+	}
+	if err := certgen.WriteFile(badKeyPath, srvKey); err != nil {
+		t.Fatal(err)
+	}
 	resilient, err := NewCertReloader(badCertPath, badKeyPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = os.WriteFile(badCertPath, []byte("corrupt"), 0o600)
+	origActive, err := resilient.GetCertificate(nil)
+	if err != nil || origActive == nil || len(origActive.Certificate) == 0 {
+		t.Fatalf("initial GetCertificate failed: cert=%v err=%v", origActive, err)
+	}
+	origLeafDER := append([]byte(nil), origActive.Certificate[0]...)
+	if err := os.WriteFile(badCertPath, []byte("corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	if err := resilient.Reload(); err == nil {
 		t.Fatal("Reload on corrupt cert must error")
 	}
-	if cert, err := resilient.GetCertificate(nil); err != nil || cert == nil {
-		t.Fatalf("active cert lost after failed Reload: cert=%v err=%v", cert, err)
+	afterActive, err := resilient.GetCertificate(nil)
+	if err != nil || afterActive == nil || len(afterActive.Certificate) == 0 {
+		t.Fatalf("active cert lost after failed Reload: cert=%v err=%v", afterActive, err)
+	}
+	if !bytes.Equal(afterActive.Certificate[0], origLeafDER) {
+		t.Fatal("failed Reload did not retain the previous active leaf certificate")
 	}
 
 	// 5) CRL revocation blocks the renewed cert immediately.
@@ -563,5 +580,124 @@ func TestEndToEndLifecycle(t *testing.T) {
 	rl.RevokeSPKI(got3[1])
 	if _, err := doCall(cliCfg); err == nil {
 		t.Fatal("certificate was accepted after SPKI revocation")
+	}
+}
+
+func TestRevocationIssuerScopeAndStaleCRL(t *testing.T) {
+	ca1, err := certgen.NewCA("issuer-one", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca2, err := certgen.NewCA("issuer-two", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1PEM, _, err := ca1.Issue("peer-1", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2PEM, _, err := ca2.Issue("peer-2", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := pem.Decode(c1PEM)
+	leaf1, _ := x509.ParseCertificate(b1.Bytes)
+	b2, _ := pem.Decode(c2PEM)
+	leaf2, _ := x509.ParseCertificate(b2.Bytes)
+
+	// Revoke leaf2's serial number under ca1's CRL — must NOT revoke leaf2 (issued by ca2).
+	crl1PEM, err := ca1.IssueCRL([]certgen.RevokedCert{{SerialNumber: leaf2.SerialNumber}}, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crl1, err := certgen.ParseCRL(crl1PEM, ca1.Cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rl := NewRevocationList()
+	if err := rl.AddCRL(crl1); err != nil {
+		t.Fatal(err)
+	}
+	if rl.IsRevoked(leaf2) {
+		t.Fatal("CRL from ca1 must not revoke certificate issued by ca2")
+	}
+	if rl.IsRevoked(leaf1) {
+		t.Fatal("unrevoked certificate from ca1 reported as revoked")
+	}
+
+	// Re-importing the same or older CRL number from ca1 must be rejected as stale.
+	if err := rl.AddCRL(crl1); err == nil {
+		t.Fatal("AddCRL must reject stale/duplicate CRL number from same issuer")
+	}
+
+	// Distinct CA keys with the exact same subject name must keep separate
+	// CRL buckets and number watermarks (e.g. during name-preserving CA rotation).
+	rotA, err := certgen.NewCA("shared-name", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotB, err := certgen.NewCA("shared-name", 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rotLeafBPEM, _, err := rotB.Issue("leaf-b", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rbB, _ := pem.Decode(rotLeafBPEM)
+	rotLeafB, _ := x509.ParseCertificate(rbB.Bytes)
+	crlAPEM, err := rotA.IssueCRLWithNumber([]certgen.RevokedCert{{SerialNumber: rotLeafB.SerialNumber}}, big.NewInt(5), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlA, err := certgen.ParseCRL(crlAPEM, rotA.Cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlBPEM, err := rotB.IssueCRLWithNumber(nil, big.NewInt(1), time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crlB, err := certgen.ParseCRL(crlBPEM, rotB.Cert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := rl.AddCRL(crlA); err != nil {
+		t.Fatalf("AddCRL(rotA #5): %v", err)
+	}
+	if err := rl.AddCRL(crlB); err != nil {
+		t.Fatalf("AddCRL(rotB #1) must not be rejected by rotA's watermark: %v", err)
+	}
+	if rl.IsRevoked(rotLeafB) {
+		t.Fatal("CRL from rotA must not revoke leaf issued by rotB with same subject name")
+	}
+
+	// GetClientCertificate returns empty cert when CRI doesn't accept active cert.
+	dir := t.TempDir()
+	cPath := filepath.Join(dir, "c.crt")
+	kPath := filepath.Join(dir, "c.key")
+	cPEM, kPEM, err := ca1.Issue("cli", nil, nil, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = certgen.WriteFile(cPath, cPEM)
+	_ = certgen.WriteFile(kPath, kPEM)
+	reloader, err := NewCertReloader(cPath, kPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cri := &tls.CertificateRequestInfo{
+		AcceptableCAs: [][]byte{ca2.Cert.RawSubject},
+		SignatureSchemes: []tls.SignatureScheme{
+			tls.ECDSAWithP256AndSHA256,
+		},
+		Version: tls.VersionTLS13,
+	}
+	got, err := reloader.GetClientCertificate(cri)
+	if err != nil {
+		t.Fatalf("GetClientCertificate unexpected error: %v", err)
+	}
+	if len(got.Certificate) != 0 {
+		t.Fatal("expected empty certificate when CRI does not accept active cert")
 	}
 }

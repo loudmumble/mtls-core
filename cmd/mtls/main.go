@@ -1,7 +1,9 @@
 // Command mtls bootstraps a fleet CA, issues and renews per-service
-// certificates, and manages X.509 CRLs for mTLS-core. All output is plain PEM
-// written atomically with 0600 permissions, usable from any language (Go
-// imports the packages directly; Python/Node load the .crt/.key files).
+// certificates, and manages X.509 CRLs for mTLS-core. All output is plain PEM,
+// usable from any language (Go imports the packages directly; Python/Node load
+// the .crt/.key files). On POSIX platforms, files are replaced atomically with
+// 0600 permissions; Windows deployments must restrict file access via
+// filesystem ACLs.
 //
 //	mtls init-ca --org NAME --dir DIR [--days 3650] [--force]
 //	mtls issue   --dir DIR --name NAME [--dns a,b] [--ip <ip-list>] [--uri spiffe://fleet/agent/NAME] [--usage both|server|client] [--out DIR] [--days 825] [--force]
@@ -10,12 +12,14 @@
 package main
 
 import (
+	"bytes"
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"net/url"
 	"os"
@@ -286,18 +290,33 @@ func revoke(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1
 	}
+	if !bytes.Equal(target.RawIssuer, ca.Cert.RawSubject) {
+		fmt.Fprintln(stderr, "error: certificate issuer does not match CA subject")
+		return 1
+	}
 	if err := target.CheckSignatureFrom(ca.Cert); err != nil {
 		fmt.Fprintf(stderr, "error: certificate was not issued by this CA: %v\n", err)
 		return 1
 	}
 
+	unlock, err := acquireFileLock(*crlPath + ".lock")
+	if err != nil {
+		fmt.Fprintf(stderr, "error: acquire CRL lock: %v\n", err)
+		return 1
+	}
+	defer unlock()
+
 	var entries []certgen.RevokedCert
 	seen := make(map[string]struct{})
+	nextNum := big.NewInt(1)
 	if existingPEM, err := os.ReadFile(*crlPath); err == nil {
 		existingCRL, perr := certgen.ParseCRL(existingPEM, ca.Cert)
 		if perr != nil {
 			fmt.Fprintf(stderr, "error: existing CRL %s is invalid: %v\n", *crlPath, perr)
 			return 1
+		}
+		if existingCRL.Number != nil && existingCRL.Number.Sign() > 0 {
+			nextNum = new(big.Int).Add(existingCRL.Number, big.NewInt(1))
 		}
 		for _, e := range existingCRL.RevokedCertificateEntries {
 			if e.SerialNumber == nil || e.SerialNumber.Sign() <= 0 {
@@ -323,7 +342,7 @@ func revoke(args []string, stdout, stderr io.Writer) int {
 			RevocationTime: time.Now(),
 		})
 	}
-	crlPEM, err := ca.IssueCRL(entries, validity)
+	crlPEM, err := ca.IssueCRLWithNumber(entries, nextNum, validity)
 	if err != nil {
 		fmt.Fprintln(stderr, "error:", err)
 		return 1

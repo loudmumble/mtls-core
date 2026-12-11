@@ -147,36 +147,38 @@ func TestCLIValidationFailures(t *testing.T) {
 	}
 
 	cases := []struct {
-		name string
-		args []string
+		name     string
+		args     []string
+		wantCode int
 	}{
-		{"no args", nil},
-		{"unknown subcommand", []string{"bogus"}},
-		{"init-ca trailing args", []string{"init-ca", "--dir", dir, "extra"}},
-		{"init-ca zero days", []string{"init-ca", "--dir", dir, "--days", "0", "--force"}},
-		{"init-ca negative days", []string{"init-ca", "--dir", dir, "--days", "-5", "--force"}},
-		{"init-ca overflow days", []string{"init-ca", "--dir", dir, "--days", "999999", "--force"}},
-		{"issue missing name", []string{"issue", "--dir", dir}},
-		{"issue path traversal ..", []string{"issue", "--dir", dir, "--name", "../ca"}},
-		{"issue path separator /", []string{"issue", "--dir", dir, "--name", "sub/svc"}},
-		{"issue dot name", []string{"issue", "--dir", dir, "--name", "."}},
-		{"issue invalid ip", []string{"issue", "--dir", dir, "--name", "s1", "--ip", "999.999.999.999"}},
-		{"issue invalid uri (no scheme)", []string{"issue", "--dir", dir, "--name", "s2", "--uri", "fleet/agent/x"}},
-		{"issue invalid usage", []string{"issue", "--dir", dir, "--name", "s3", "--usage", "admin"}},
-		{"issue trailing args", []string{"issue", "--dir", dir, "--name", "s4", "--dns", "a.com", "b.com"}},
-		{"issue days exceeds CA", []string{"issue", "--dir", dir, "--name", "s5", "--days", "5000"}},
-		{"renew missing key", []string{"renew", "--dir", dir, "--name", "s6"}},
-		{"renew trailing args", []string{"renew", "--dir", dir, "--name", "s6", "--key", "k.key", "extra"}},
-		{"revoke missing cert", []string{"revoke", "--dir", dir}},
-		{"revoke zero days", []string{"revoke", "--dir", dir, "--cert", "c.crt", "--days", "0"}},
-		{"revoke trailing args", []string{"revoke", "--dir", dir, "--cert", "c.crt", "extra"}},
+		{"no args", nil, 2},
+		{"unknown subcommand", []string{"bogus"}, 2},
+		{"init-ca trailing args", []string{"init-ca", "--dir", dir, "extra"}, 2},
+		{"init-ca zero days", []string{"init-ca", "--dir", dir, "--days", "0", "--force"}, 2},
+		{"init-ca negative days", []string{"init-ca", "--dir", dir, "--days", "-5", "--force"}, 2},
+		{"init-ca overflow days", []string{"init-ca", "--dir", dir, "--days", "999999", "--force"}, 2},
+		{"issue missing name", []string{"issue", "--dir", dir}, 2},
+		{"issue path traversal ..", []string{"issue", "--dir", dir, "--name", "../ca"}, 2},
+		{"issue path separator /", []string{"issue", "--dir", dir, "--name", "sub/svc"}, 2},
+		{"issue dot name", []string{"issue", "--dir", dir, "--name", "."}, 2},
+		{"issue invalid ip", []string{"issue", "--dir", dir, "--name", "s1", "--ip", "999.999.999.999"}, 2},
+		{"issue invalid uri (no scheme)", []string{"issue", "--dir", dir, "--name", "s2", "--uri", "fleet/agent/x"}, 2},
+		{"issue invalid usage", []string{"issue", "--dir", dir, "--name", "s3", "--usage", "admin"}, 2},
+		{"issue trailing args", []string{"issue", "--dir", dir, "--name", "s4", "--dns", "a.com", "b.com"}, 2},
+		{"issue days exceeds CA", []string{"issue", "--dir", dir, "--name", "s5", "--days", "5000"}, 1},
+		{"renew missing key flag", []string{"renew", "--dir", dir, "--name", "s6"}, 2},
+		{"renew missing key file", []string{"renew", "--dir", dir, "--name", "s6", "--key", filepath.Join(dir, "nope.key")}, 1},
+		{"renew trailing args", []string{"renew", "--dir", dir, "--name", "s6", "--key", "k.key", "extra"}, 2},
+		{"revoke missing cert", []string{"revoke", "--dir", dir}, 2},
+		{"revoke zero days", []string{"revoke", "--dir", dir, "--cert", "c.crt", "--days", "0"}, 2},
+		{"revoke trailing args", []string{"revoke", "--dir", dir, "--cert", "c.crt", "extra"}, 2},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			code, _, _ := execCLI(tc.args...)
-			if code == 0 {
-				t.Fatalf("expected non-zero exit code for %v, got 0", tc.args)
+			if code != tc.wantCode {
+				t.Fatalf("exit code for %v = %d, want %d", tc.args, code, tc.wantCode)
 			}
 		})
 	}
@@ -227,7 +229,7 @@ func TestCLIRenewAndRevoke(t *testing.T) {
 		t.Fatal("CLI renew did not assign a new serial number")
 	}
 
-	// Revoke the renewed cert and verify CRL parses cleanly and marks cert revoked.
+	// Revoke the renewed cert and verify CRL parses cleanly with CRL number 1.
 	if code, _, errOut := execCLI("revoke", "--dir", dir, "--cert", certPath); code != 0 {
 		t.Fatalf("revoke failed: %s", errOut)
 	}
@@ -239,16 +241,44 @@ func TestCLIRenewAndRevoke(t *testing.T) {
 	caPEM, _ := os.ReadFile(filepath.Join(dir, "ca.crt"))
 	cab, _ := pem.Decode(caPEM)
 	caCert, _ := x509.ParseCertificate(cab.Bytes)
-	crl, err := certgen.ParseCRL(crlPEM, caCert)
+	crl1, err := certgen.ParseCRL(crlPEM, caCert)
 	if err != nil {
 		t.Fatalf("ParseCRL on CLI output: %v", err)
 	}
+	if crl1.Number == nil || crl1.Number.Int64() != 1 {
+		t.Fatalf("first CRL number = %v, want 1", crl1.Number)
+	}
 	rl := mtls.NewRevocationList()
-	if err := rl.AddCRL(crl); err != nil {
+	if err := rl.AddCRL(crl1); err != nil {
 		t.Fatal(err)
 	}
 	if !rl.IsRevoked(newCert) {
 		t.Fatal("revoked cert not marked revoked in RevocationList")
+	}
+
+	// Revoking a second cert increments CRL number monotonically to 2.
+	if code, _, errOut := execCLI("issue", "--dir", dir, "--name", "agent-2", "--out", svcDir); code != 0 {
+		t.Fatalf("issue agent-2 failed: %s", errOut)
+	}
+	if code, _, errOut := execCLI("revoke", "--dir", dir, "--cert", filepath.Join(svcDir, "agent-2.crt")); code != 0 {
+		t.Fatalf("second revoke failed: %s", errOut)
+	}
+	crl2PEM, err := os.ReadFile(crlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	crl2, err := certgen.ParseCRL(crl2PEM, caCert)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if crl2.Number == nil || crl2.Number.Int64() != 2 {
+		t.Fatalf("second CRL number = %v, want 2", crl2.Number)
+	}
+	if len(crl2.RevokedCertificateEntries) != 2 {
+		t.Fatalf("expected 2 revoked entries in CRL #2, got %d", len(crl2.RevokedCertificateEntries))
+	}
+	if err := rl.AddCRL(crl2); err != nil {
+		t.Fatalf("AddCRL(crl2) failed: %v", err)
 	}
 
 	// Verify all generated files (.crt, .key, .crl) are 0600 on POSIX platforms.

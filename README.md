@@ -40,16 +40,19 @@ go build -o build/mtls ./cmd/mtls
 ./build/mtls issue --dir ./secrets --name agent-1 \
     --uri spiffe://my-fleet/agent/agent-1 --usage client --out ./secrets/agent-1
 
-# 4. Renew a leaf cert using its existing key (preserves SPKIFingerprint):
+# 4. Routine rotation (reuses existing key, preserves SPKIFingerprint — do NOT use for compromise recovery):
 ./build/mtls renew --dir ./secrets --name agent-1 \
     --key ./secrets/agent-1/agent-1.key \
     --uri spiffe://my-fleet/agent/agent-1 --usage client \
     --out ./secrets/agent-1 --force
 
-# 5. Revoke a compromised certificate (updates DIR/ca.crl):
+# 5. Compromise recovery: revoke the existing cert BEFORE overwriting it, then issue a new key with `issue --force`:
 ./build/mtls revoke --dir ./secrets --cert ./secrets/agent-1/agent-1.crt
+./build/mtls issue --dir ./secrets --name agent-1 \
+    --uri spiffe://my-fleet/agent/agent-1 --usage client \
+    --out ./secrets/agent-1 --force
 ```
-Pass `--force` when intentionally rotating/overwriting an existing CA or certificate.
+Pass `--force` when intentionally rotating/overwriting an existing CA or certificate. Because `mtls revoke` takes a certificate path (and adds its serial to `DIR/ca.crl`), also add the compromised key's `SPKIFingerprint` to each peer's revocation list via `rl.RevokeSPKI(fp)` if any other certificates could share that key.
 
 ## Integrate — Go service
 ```go
@@ -57,12 +60,24 @@ caPEM, err := os.ReadFile("ca.crt")
 if err != nil { log.Fatal(err) }
 pool, err := mtls.LoadCertPool(caPEM)
 if err != nil { log.Fatal(err) }
+caBlock, _ := pem.Decode(caPEM)
+caCert, err := x509.ParseCertificate(caBlock.Bytes)
+if err != nil { log.Fatal(err) }
 
 // Hot-reloadable cert + optional revocation list + handshake-time authorizer:
 reloader, err := mtls.NewCertReloader("svc.crt", "svc.key")
 if err != nil { log.Fatal(err) }
 
-rl := mtls.NewRevocationList() // populate with rl.AddCRL(...) / rl.RevokeSPKI(...)
+// After each `mtls revoke`, distribute DIR/ca.crl to every peer, verify it
+// against caCert with certgen.ParseCRL, and call rl.AddCRL(crl):
+rl := mtls.NewRevocationList()
+if crlPEM, err := os.ReadFile("ca.crl"); err == nil {
+    crl, err := certgen.ParseCRL(crlPEM, caCert)
+    if err != nil { log.Fatal(err) }
+    if err := rl.AddCRL(crl); err != nil { log.Fatal(err) }
+} else if !errors.Is(err, os.ErrNotExist) {
+    log.Fatal(err)
+}
 
 sc, err := mtls.DynamicServerConfig(
     reloader, pool,
@@ -104,10 +119,11 @@ The CA and certs are plain PEM, so non-Go services use their stdlib TLS:
 - **Node:** `https.createServer({cert, key, ca, requestCert:true,
   rejectUnauthorized:true})`; outbound `new https.Agent({cert, key, ca})`.
 
-> Note: `X25519MLKEM768` hybrid post-quantum key exchange is guaranteed between
-> Go ≥1.24 peers; non-Go peers negotiate it when their underlying TLS stack
-> (e.g. OpenSSL ≥3.5) supports and enables `X25519MLKEM768`, otherwise falling
-> back to classical TLS 1.3 `X25519`.
+> Note: Go ≥1.24 peers negotiate `X25519MLKEM768` hybrid post-quantum key
+> exchange **by default** (it is disabled if `GODEBUG=tlsmlkem=0` is set or
+> `CurvePreferences` omits it); non-Go peers negotiate it when their underlying
+> TLS stack (e.g. OpenSSL ≥3.5) supports and enables `X25519MLKEM768`,
+> otherwise falling back to classical TLS 1.3 `X25519`.
 
 ## Verify
 `go build ./... && go vet ./... && go test -race ./...` — proves real mutual
